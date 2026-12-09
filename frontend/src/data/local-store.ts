@@ -16,18 +16,28 @@ function readStorage(): Record<string, EntryRow[]> {
   const raw = window.localStorage.getItem(STORAGE_KEY)
   if (!raw) {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
+    cache = fallback
     return fallback
   }
   try {
     const parsed = JSON.parse(raw) as Record<string, EntryRow[]>
-    return { ...fallback, ...parsed }
+    cache = { ...fallback, ...parsed }
+    return cache
   } catch {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fallback))
+    cache = fallback
     return fallback
   }
 }
 
 let cache: Record<string, EntryRow[]> | null = null
+
+if (typeof window !== 'undefined' && window.addEventListener) {
+  // 另一个页面写入同一份 localStorage 时，丢掉本页缓存，下一次读取拿到最新状态。
+  window.addEventListener('storage', (event) => {
+    if (event.key === STORAGE_KEY) cache = null
+  })
+}
 
 export function allRows(): Record<string, EntryRow[]> {
   if (cache === null) {
@@ -38,6 +48,12 @@ export function allRows(): Record<string, EntryRow[]> {
 
 export function listRows(key: string): EntryRow[] {
   return allRows()[key] ?? []
+}
+
+/** 绕过本页缓存直接读持久化数据，用于核验跨页操作后的最新状态。 */
+export function refreshRows(key: string): EntryRow[] {
+  cache = readStorage()
+  return cache[key] ?? []
 }
 
 export function saveRows(key: string, rows: EntryRow[]): void {

@@ -50,8 +50,8 @@ export function getCalibrationsForDevice(deviceCode: string): EntryRow[] {
 }
 
 /** 设备到期时自动生成班次交班待办（写入者：device→handover） */
-export function createHandoverTodoForOverdueDevice(deviceRow: EntryRow): void {
-  if (!isMaintenanceOverdue(deviceRow)) return
+export function createHandoverTodoForOverdueDevice(deviceRow: EntryRow): { todo: EntryRow; overdue: boolean } | null {
+  if (!isMaintenanceOverdue(deviceRow)) return null
   const handoverRows = listRows('handover')
   const id = Math.max(0, ...handoverRows.map((r) => Number(r.id) || 0)) + 1
   const todo: EntryRow = {
@@ -68,5 +68,6 @@ export function createHandoverTodoForOverdueDevice(deviceRow: EntryRow): void {
     附注: `由设备#${deviceRow.id}自动生成`,
   }
   saveRows('handover', [...handoverRows, todo])
+  return { todo, overdue: true }
 }
 

@@ -17,6 +17,8 @@ import * as monthly from './monthly'
 import * as handover from './handover'
 import * as audit from './audit'
 
+export type ModuleDomain = typeof station
+
 const DOMAINS = {
   station,
   water,
@@ -38,6 +40,7 @@ const DOMAINS = {
   audit,
 }
 
+/** 同步取得领域模块；只留给测试与内部工具使用，产品代码走按需载入。 */
 export function domainFor(key: string) {
   const domain = DOMAINS[key as keyof typeof DOMAINS]
   if (!domain) throw new Error(`没有登记名为 ${key} 的本地领域模块`)

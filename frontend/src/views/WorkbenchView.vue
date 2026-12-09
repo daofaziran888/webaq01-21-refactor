@@ -9,8 +9,8 @@
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
-        <button class="btn" data-testid="export" type="button" @click="exportRows">
-          导出{{ meta.name }}清单
+        <button class="btn" data-testid="export" type="button" :disabled="exporting" @click="exportRows">
+          {{ exporting ? '正在生成…' : `导出${meta.name}清单` }}
         </button>
         <button
           v-if="hasCrossModules"
@@ -77,7 +77,18 @@
       </thead>
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
-          <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
+          <td v-for="column in meta.fields" :key="column">
+            <button
+              v-if="meta.key === 'handover' && column === '登记编号'"
+              class="link"
+              type="button"
+              :data-testid="`todo-${row.id}`"
+              @click="openTodo(row)"
+            >
+              {{ row[column] }}
+            </button>
+            <span v-else>{{ row[column] ?? '—' }}</span>
+          </td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
@@ -116,10 +127,30 @@
       </form>
     </div>
 
+    <!-- 凭原编号回查交班待办 -->
+    <div v-if="todoDetail" class="modal-backdrop" data-testid="todo-modal">
+      <div class="modal">
+        <h3>交班待办核对</h3>
+        <p class="page-desc">台账按原编号 {{ originalCode(todoDetail) || '—' }} 回查实际交班记录。</p>
+        <dl class="todo-detail">
+          <dt>登记编号</dt><dd data-testid="todo-detail-code">{{ originalCode(todoDetail) || '—' }}</dd>
+          <dt>当前状态</dt><dd data-testid="todo-detail-status">{{ todoDetail.status }}</dd>
+          <dt>接班范围</dt><dd data-testid="todo-detail-scope">{{ scopeLabel(todoDetail) }}</dd>
+          <dt>交班人员</dt><dd>{{ todoDetail['交班人员'] || '—' }}</dd>
+          <dt>接班人员</dt><dd>{{ todoDetail['接班人员'] || '—' }}</dd>
+          <dt>待办事项</dt><dd data-testid="todo-detail-item">{{ todoDetail['待办事项'] || '—' }}</dd>
+          <dt>附注</dt><dd data-testid="todo-detail-note">{{ todoDetail['附注'] || '—' }}</dd>
+        </dl>
+        <div class="page-actions">
+          <button class="btn" data-testid="todo-close" type="button" @click="todoDetail = null">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="sideEffectNote" class="side-effect-note">{{ sideEffectNote }}</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="sideEffectNote" class="side-effect-note" data-testid="export-note">{{ sideEffectNote }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="export-error">{{ errorMessage }}</span>
     </footer>
   </section>
 </template>
@@ -129,30 +160,20 @@ import { computed, onMounted, ref, watch } from 'vue'
 
 import {
   createEntry,
+  downloadCsv,
   downloadEntries,
+  exportRowsAsCsv,
+  filterRows,
   listEntries,
   moduleMeta,
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
-import { allRows } from '@/data/local-store'
+import { allRows, refreshRows } from '@/data/local-store'
+// 交班列表与导出一开始就用同一份交班规则，点导出时不再另取脚本。
+import { filtersPickSuccessor, handoverScopeLabel, handoverScopeOf } from '@/domain/handover'
 
-// 跨模块消费者
-import { getWaterRecordsForStation, getAirRecordsForStation, getNoiseRecordsForStation, getPatrolPathsForStation, getAlertSummaryForStation, getDevicesForStation } from '@/domain/station'
-import { submitWaterWithAlertCheck } from '@/domain/water'
-import { checkNoiseAndAlert } from '@/domain/noise'
-import { checkAirAndAlert } from '@/domain/air'
-import { createAuditForLabReport } from '@/domain/lab'
-import { checkCalibrationAndAlert, updateDeviceOnCalibration } from '@/domain/calibration'
-import { sectionMonitoringSnapshot } from '@/domain/flow'
-import { buildSampleTrace, suggestCalibrationForSample } from '@/domain/transfer'
-import { createHandoverTodoForOverdueDevice } from '@/domain/device'
-import { createHandoverOnAlertConfirm } from '@/domain/alert'
-import { createAuditOnMonthlyConfirm } from '@/domain/monthly'
-import { handoverSummaryForPerson, generateHandoverPatrolReminder } from '@/domain/handover'
-import { rejectAuditAndRevert } from '@/domain/audit'
-import { planktonEcologicalIndicator } from '@/domain/plankton'
-import { sedimentFlowJointTrend } from '@/domain/sediment'
+type CrossSection = { moduleKey: string; label: string; columns: string[]; rows: EntryRow[] }
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -164,18 +185,20 @@ const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
+const exportRequestId = ref(0)
+const exporting = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossPanel = ref(false)
+const todoDetail = ref<EntryRow | null>(null)
 
 // 跨模块关联
 const hasCrossModules = computed(() => {
   return ['station', 'patrol', 'flow', 'transfer', 'handover'].includes(props.moduleKey)
 })
 
-const crossModules = ref<Array<{ moduleKey: string; label: string; columns: string[]; rows: EntryRow[] }>>([])
+const crossModules = ref<CrossSection[]>([])
 
-function buildCrossPanelData() {
-  crossModules.value = []
+async function buildCrossPanelData() {
   const data = allRows()
 
   if (props.moduleKey === 'station') {
@@ -183,47 +206,49 @@ function buildCrossPanelData() {
     const confirmedStation = rows.value.find((r) => r.status === '已确认')
     if (confirmedStation) {
       const code = String(confirmedStation['站点编号'] || '')
-      crossModules.value = [
+      const mod = await import('@/domain/station')
+      const sections: CrossSection[] = [
         {
           moduleKey: 'water',
           label: '关联水质记录',
           columns: ['采样点位', '溶解氧值', '浊度读数', 'status'],
-          rows: getWaterRecordsForStation(code),
+          rows: mod.getWaterRecordsForStation(code),
         },
         {
           moduleKey: 'air',
           label: '关联气体分析',
           columns: ['监测点位', '二氧化硫', '氮氧化物', 'status'],
-          rows: getAirRecordsForStation(code),
+          rows: mod.getAirRecordsForStation(code),
         },
         {
           moduleKey: 'noise',
           label: '关联噪声监测',
           columns: ['监测点位', '分贝读数', '监测时段', 'status'],
-          rows: getNoiseRecordsForStation(code),
+          rows: mod.getNoiseRecordsForStation(code),
         },
         {
           moduleKey: 'patrol',
           label: '关联巡查路径',
           columns: ['起点编号', '终点编号', '路径长度', 'status'],
-          rows: getPatrolPathsForStation(code),
+          rows: mod.getPatrolPathsForStation(code),
         },
         {
           moduleKey: 'device',
           label: '关联监测设备',
           columns: ['设备编号', '校准日期', '下次维护', 'status'],
-          rows: getDevicesForStation(code),
+          rows: mod.getDevicesForStation(code),
         },
       ]
-      const alertSummary = getAlertSummaryForStation(code)
+      const alertSummary = mod.getAlertSummaryForStation(code)
       if (alertSummary.total > 0) {
-        crossModules.value.push({
+        sections.push({
           moduleKey: 'alert',
           label: `超标报警汇总 (共${alertSummary.total}条)`,
           columns: [],
           rows: [],
         })
       }
+      crossModules.value = sections
     }
   } else if (props.moduleKey === 'patrol') {
     const confirmedPatrol = rows.value.find((r) => r.status === '已确认')
@@ -246,11 +271,11 @@ function buildCrossPanelData() {
     const confirmedFlow = rows.value.find((r) => r.status === '已确认')
     if (confirmedFlow) {
       const section = String(confirmedFlow['断面编号'] || '')
-      const snap = sectionMonitoringSnapshot(section)
+      const mod = await import('@/domain/flow')
       crossModules.value = [
         {
           moduleKey: 'summary',
-          label: `断面 ${section} 综合监测`,
+          label: `断面 ${section} 综合监测（${mod.sectionMonitoringSnapshot(section).waterRecords} 条水质）`,
           columns: [],
           rows: [],
         },
@@ -260,7 +285,8 @@ function buildCrossPanelData() {
     const confirmedTransfer = rows.value.find((r) => r.status === '已确认')
     if (confirmedTransfer) {
       const sampleCode = String(confirmedTransfer['样品编号'] || '')
-      const trace = buildSampleTrace(sampleCode)
+      const mod = await import('@/domain/transfer')
+      const trace = mod.buildSampleTrace(sampleCode)
       crossModules.value = [
         {
           moduleKey: 'trace',
@@ -271,14 +297,15 @@ function buildCrossPanelData() {
       ]
     }
   } else if (props.moduleKey === 'handover') {
-    const handover = rows.value[rows.value.length - 1]
-    if (handover) {
-      const person = String(handover['交班人员'] || '')
-      const summary = handoverSummaryForPerson(person)
+    const anchor = rows.value[rows.value.length - 1]
+    if (anchor) {
+      const person = String(anchor['负责人'] || anchor['交班人员'] || '')
+      const mod = await import('@/domain/handover')
+      const summary = mod.handoverSummaryForPerson(person)
       crossModules.value = [
         {
           moduleKey: 'summary',
-          label: `交班汇总：待处理 ${summary.totalPendingItems} 项`,
+          label: `交班汇总：${mod.handoverScopeLabel(anchor)}，待处理 ${summary.totalPendingItems} 项`,
           columns: [],
           rows: [],
         },
@@ -307,12 +334,82 @@ function resetFilters() {
   void reload()
 }
 
+function originalCode(row: EntryRow): string {
+  return String(row['登记编号'] || '')
+}
+
+function scopeLabel(row: EntryRow): string {
+  if (meta.key !== 'handover') return ''
+  return handoverScopeLabel(row)
+}
+
+function openTodo(row: EntryRow) {
+  // 直接读持久化数据，另一页面刚确认的结果不会被本页缓存盖住。
+  const latest = refreshRows('handover').find((item) => Number(item.id) === Number(row.id))
+  todoDetail.value = latest ? { ...latest } : { ...row }
+}
+
+function countCsvRows(content: string): number {
+  return Math.max(0, content.replace(/﻿/, '').split('\n').filter(Boolean).length - 1)
+}
+
 async function exportRows() {
   errorMessage.value = ''
+  sideEffectNote.value = ''
+  if (meta.key !== 'handover') {
+    // 其他模块保持原有导出行为，CSV 列、筛选结果不变。
+    downloadEntries(meta.key, filters.value)
+    return
+  }
+
+  // 交班清单：先按当前筛选得到可见记录，再收口到这一条交班记录所属的接班范围。
+  const requestId = ++exportRequestId.value
+  exporting.value = true
+  const latestRows = refreshRows('handover')
+  const visibleRows = filterRows(latestRows, filters.value)
+  const pickedSuccessor = filtersPickSuccessor(filters.value)
+  let anchor: EntryRow | undefined
+  let scopeRows: EntryRow[]
+  if (pickedSuccessor) {
+    // 用户直接在「接班人员」筛选框写了范围：沿用原有包含检索语义。
+    scopeRows = visibleRows
+  } else {
+    anchor = visibleRows[0]
+    if (!anchor) {
+      exporting.value = false
+      errorMessage.value = '当前没有可导出的交班记录'
+      return
+    }
+    const shift = handoverScopeOf(anchor).shift
+    scopeRows = visibleRows.filter((row) => handoverScopeOf(row).shift === shift)
+  }
+  const snapshot = scopeRows.map((row) => ({ ...row }))
+  const frozen = exportRowsAsCsv('handover', snapshot)
+  const deliveredScope = pickedSuccessor
+    ? `接班人员 ${filters.value['接班人员'].trim()}`
+    : handoverScopeLabel(anchor ?? snapshot[0] ?? {})
+
   try {
-    await downloadEntries(meta.key, filters.value)
+    // 文件生成需要一点时间；期间别的页面可能已经确认了原待办。
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    if (requestId !== exportRequestId.value) return
+    const nowRows = refreshRows('handover')
+    const stale = snapshot.find((row) => {
+      const now = nowRows.find((item) => Number(item.id) === Number(row.id))
+      return !now || String(now.status) !== String(row.status)
+    })
+    if (stale) {
+      // 旧请求随即失效，不再补发过期文件；提示按新状态重新取用。
+      const now = nowRows.find((item) => Number(item.id) === Number(stale.id))
+      errorMessage.value = `导出请求已失效：${originalCode(stale)} 在点下导出后由「${stale.status}」变为「${now?.status ?? '记录已移除'}」，请按新状态重新取用清单`
+      return
+    }
+    downloadCsv(frozen.filename, frozen.content)
+    sideEffectNote.value = `已按 ${deliveredScope} 交付 ${countCsvRows(frozen.content)} 条交班记录，办理状态取自点下导出时的请求`
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '导出失败'
+  } finally {
+    exporting.value = false
   }
 }
 
@@ -345,39 +442,46 @@ async function runActionWithSideEffect(action: string, row: EntryRow) {
     if (!result.ok) throw new Error(result.message)
 
     // 执行跨模块副作用
-    const note = applyCrossModuleSideEffect(action, row)
+    const note = await applyCrossModuleSideEffect(action, row)
     if (note) sideEffectNote.value = note
 
+    if (meta.key === 'handover' && todoDetail.value) {
+      await openTodo({ ...row })
+    }
     await reload()
-    if (showCrossPanel.value) buildCrossPanelData()
+    if (showCrossPanel.value) await buildCrossPanelData()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
 }
 
-function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
+async function applyCrossModuleSideEffect(action: string, row: EntryRow): Promise<string> {
   const notes: string[] = []
 
   // 水质记录提交确认 → 触发超标报警检查
   if (props.moduleKey === 'water' && action === '提交确认') {
+    const { submitWaterWithAlertCheck } = await import('@/domain/water')
     const { alert } = submitWaterWithAlertCheck(row)
     if (alert) notes.push(`自动生成超标报警 #${alert.id}`)
   }
 
   // 噪声监测提交确认 → 触发噪声报警
   if (props.moduleKey === 'noise' && action === '提交确认') {
+    const { checkNoiseAndAlert } = await import('@/domain/noise')
     const alert = checkNoiseAndAlert(row)
     if (alert) notes.push(`噪声超标，已生成报警 #${alert.id}`)
   }
 
   // 气体分析提交确认 → 触发空气质控报警
   if (props.moduleKey === 'air' && action === '提交确认') {
+    const { checkAirAndAlert } = await import('@/domain/air')
     const alert = checkAirAndAlert(row)
     if (alert) notes.push(`气体超标，已生成报警 #${alert.id}`)
   }
 
   // 标样核查完成 → 核查结果异常报警 + 设备状态更新
   if (props.moduleKey === 'calibration' && action === '完成核查') {
+    const { checkCalibrationAndAlert, updateDeviceOnCalibration } = await import('@/domain/calibration')
     const alert = checkCalibrationAndAlert(row)
     if (alert) notes.push(`核查异常，已生成报警 #${alert.id}`)
     const { message } = updateDeviceOnCalibration(row)
@@ -386,24 +490,28 @@ function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
 
   // 分析报告生成 → 触发审核
   if (props.moduleKey === 'lab' && action === '生成报告') {
+    const { createAuditForLabReport } = await import('@/domain/lab')
     const audit = createAuditForLabReport(row)
     if (audit) notes.push(`已生成审核任务 #${audit.id}`)
   }
 
   // 监测月报提交 → 触发审核
   if (props.moduleKey === 'monthly' && action === '提交月报') {
+    const { createAuditOnMonthlyConfirm } = await import('@/domain/monthly')
     const audit = createAuditOnMonthlyConfirm(row)
     if (audit) notes.push(`已生成审核任务 #${audit.id}`)
   }
 
   // 超标报警确认 → 生成班次交班
   if (props.moduleKey === 'alert' && action === '发出报警') {
+    const { createHandoverOnAlertConfirm } = await import('@/domain/alert')
     const todo = createHandoverOnAlertConfirm(row)
     if (todo) notes.push(`已生成交班待办 #${todo.id}`)
   }
 
   // 样品流转确认 → 生成标样核查建议
   if (props.moduleKey === 'transfer' && action === '提交确认') {
+    const { suggestCalibrationForSample } = await import('@/domain/transfer')
     const sampleCode = String(row['样品编号'] || '')
     const cal = suggestCalibrationForSample(sampleCode)
     if (cal) notes.push(`建议标样核查 #${cal.id}`)
@@ -411,19 +519,21 @@ function applyCrossModuleSideEffect(action: string, row: EntryRow): string {
 
   // 设备确认 → 检测过期生成交班
   if (props.moduleKey === 'device' && action === '提交确认') {
-    createHandoverTodoForOverdueDevice(row)
-    const overdue = new Date(String(row['下次维护'] || '')).getTime() < Date.now()
-    if (overdue) notes.push(`设备已过期，自动生成交班待办`)
+    const { createHandoverTodoForOverdueDevice } = await import('@/domain/device')
+    const created = createHandoverTodoForOverdueDevice(row)
+    if (created) notes.push(`设备已过期，自动生成交班待办 #${created.todo.id}`)
   }
 
   // 审核不通过 → 撤回关联记录
   if (props.moduleKey === 'audit' && action === '提交审核') {
+    const { rejectAuditAndRevert } = await import('@/domain/audit')
     const { revertCount } = rejectAuditAndRevert(row)
     if (revertCount > 0) notes.push(`审核不通过，已撤回 ${revertCount} 条关联记录`)
   }
 
   // 班次交班确认 → 生成巡检提醒
   if (props.moduleKey === 'handover' && action === '确认交班') {
+    const { generateHandoverPatrolReminder } = await import('@/domain/handover')
     const { message } = generateHandoverPatrolReminder(row)
     notes.push(message)
   }
@@ -440,14 +550,14 @@ async function reload() {
     if (current !== requestNumber) return
     rows.value = payload.items
     total.value = payload.total
-    if (showCrossPanel.value) buildCrossPanelData()
+    if (showCrossPanel.value) await buildCrossPanelData()
   } catch (error) {
     if (current === requestNumber) errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
 }
 
 watch(showCrossPanel, (val) => {
-  if (val) buildCrossPanelData()
+  if (val) void buildCrossPanelData()
 })
 
 onMounted(reload)
